@@ -1,0 +1,9 @@
+#pragma once
+#include <libc/core.h>
+#include <Am/Z/Zlib.h>
+#include <Am/Lang/ClassRef.h>
+#include <Am/Lang/UByte.h>
+#include <Am/Lang/UInt.h>
+#include <Am/Lang/Int.h>
+#include <Am/Lang/Array.h>
+#include <Am/Lang/Object.h>

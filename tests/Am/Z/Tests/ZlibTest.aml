@@ -1,0 +1,224 @@
+namespace Am.Z.Tests {
+
+    // Tests for `Am.Z.Zlib`. Mix of:
+    //   - Hardcoded reference vectors against external zlib (so a
+    //     binding regression can't masquerade as a self-consistent
+    //     round-trip).
+    //   - Round-trip deflate → inflate (covers the streaming bits the
+    //     vectors don't, and protects against a hypothetical bug that
+    //     happens to be symmetric across both directions).
+    //   - Boundary cases: offset + length slicing, exact byte-consumed
+    //     reporting for callers walking a packfile.
+    class ZlibTest {
+        import Am.Lang
+        import Am.Z
+        import Am.Tests
+
+        // CRC-32 of "123456789" — the canonical reference vector that
+        // every CRC-32 implementation worth its salt agrees on.
+        test crc32StandardVector() {
+            var bytes = "123456789".toBytes("UTF-8")
+            var c = Zlib.crc32(bytes)
+            Assert.assertTrue(c == 0xCBF43926UI)
+        }
+
+        // CRC-32 of the empty string is 0.
+        test crc32OfEmpty() {
+            var bytes = "".toBytes("UTF-8")
+            var c = Zlib.crc32(bytes)
+            Assert.assertTrue(c == 0UI)
+        }
+
+        // Cross-checked against `python -c "import zlib; print(hex(zlib.crc32(b'abc')))"`.
+        test crc32OfAbc() {
+            var bytes = "abc".toBytes("UTF-8")
+            var c = Zlib.crc32(bytes)
+            Assert.assertTrue(c == 0x352441C2UI)
+        }
+
+        // Adler-32 of the empty string is 1 (the initial accumulator).
+        test adler32OfEmpty() {
+            var bytes = "".toBytes("UTF-8")
+            var a = Zlib.adler32(bytes)
+            Assert.assertTrue(a == 1UI)
+        }
+
+        // RFC 1950 reference vector.
+        test adler32OfWikipedia() {
+            var bytes = "Wikipedia".toBytes("UTF-8")
+            var a = Zlib.adler32(bytes)
+            Assert.assertTrue(a == 0x11E60398UI)
+        }
+
+        test adler32OfAbc() {
+            var bytes = "abc".toBytes("UTF-8")
+            var a = Zlib.adler32(bytes)
+            Assert.assertTrue(a == 0x024D0127UI)
+        }
+
+        // Hand-rolled zlib stream of "Hello, World!" produced by
+        //   python -c "import zlib; print(zlib.compress(b'Hello, World!').hex())"
+        // 21 compressed bytes; the input (13 bytes) is the well-known
+        // pangram-lite test string. If the native binding is wired up
+        // correctly this byte-for-byte vector inflates to "Hello, World!".
+        test inflateKnownStream() {
+            var compressed = ZlibTest.fromHex("789cf348cdc9c9d75108cf2fca495104001f9e046a")
+            var consumed = new Int[1]
+            var out = Zlib.inflate(compressed, 0, compressed.length().toInt(), 13, consumed)
+
+            Assert.assertEquals("Hello, World!", String.fromBytes(out, "UTF-8"))
+            Assert.assertEquals(compressed.length().toInt(), consumed[0UI])
+        }
+
+        // `consumedOut[0]` must equal the actual stream length, not the
+        // `length` argument we passed. Important when callers hand us a
+        // pack buffer that extends past the current object.
+        test inflateReportsExactCompressedLength() {
+            var compressed = ZlibTest.fromHex("789cf348cdc9c9d75108cf2fca495104001f9e046a")
+            // Pad with junk after the stream — inflate must stop at the
+            // end of the zlib block and tell us exactly how far it got.
+            var padded = new UByte[compressed.length() + 10UI]
+            var i = 0UI
+            while (i < compressed.length()) {
+                padded[i] = compressed[i]
+                i++
+            }
+            var j = 0UI
+            while (j < 10UI) {
+                padded[compressed.length() + j] = 0xFFUB
+                j++
+            }
+            var consumed = new Int[1]
+            var out = Zlib.inflate(padded, 0, padded.length().toInt(), 13, consumed)
+            Assert.assertEquals("Hello, World!", String.fromBytes(out, "UTF-8"))
+            Assert.assertEquals(compressed.length().toInt(), consumed[0UI])
+        }
+
+        // Inflate from a non-zero offset. Mirrors how a packfile parser
+        // points at the start of a single object inside the pack.
+        test inflateAtOffset() {
+            var compressed = ZlibTest.fromHex("789cf348cdc9c9d75108cf2fca495104001f9e046a")
+            var withPrefix = new UByte[compressed.length() + 7UI]
+            // 7 bytes of garbage prefix.
+            var p = 0UI
+            while (p < 7UI) {
+                withPrefix[p] = 0xAAUB
+                p++
+            }
+            var i = 0UI
+            while (i < compressed.length()) {
+                withPrefix[7UI + i] = compressed[i]
+                i++
+            }
+            var consumed = new Int[1]
+            var out = Zlib.inflate(withPrefix, 7, compressed.length().toInt(), 13, consumed)
+            Assert.assertEquals("Hello, World!", String.fromBytes(out, "UTF-8"))
+            Assert.assertEquals(compressed.length().toInt(), consumed[0UI])
+        }
+
+        // Round-trip — what we deflate must inflate back to the original.
+        // Hits the deflate path that the static vector tests don't.
+        test deflateInflateRoundTripShort() {
+            var original = "AmLang ❤ zlib".toBytes("UTF-8")
+            var compressed = Zlib.deflate(original)
+            var consumed = new Int[1]
+            var restored = Zlib.inflate(compressed, 0, compressed.length().toInt(),
+                                         original.length().toInt(), consumed)
+            ZlibTest.assertBytesEqual(original, restored)
+        }
+
+        // Round-trip a few KB of mixed content — exercises a stream that
+        // actually compresses, not just zlib's stored-block path that
+        // tiny inputs may use.
+        test deflateInflateRoundTripLong() {
+            var sb = new StringBuilder()
+            // ~1300 bytes of mixed-but-redundant text. Real-world git
+            // blobs (commit messages, source code) compress well; this
+            // mimics that distribution.
+            var n = 0
+            while (n < 50) {
+                sb.add("the quick brown fox jumps over the lazy dog. ")
+                n++
+            }
+            var original = sb.toString().toBytes("UTF-8")
+            var compressed = Zlib.deflate(original)
+            // Sanity: compression actually happened.
+            Assert.assertTrue(compressed.length() < original.length())
+            var consumed = new Int[1]
+            var restored = Zlib.inflate(compressed, 0, compressed.length().toInt(),
+                                         original.length().toInt(), consumed)
+            ZlibTest.assertBytesEqual(original, restored)
+            Assert.assertEquals(compressed.length().toInt(), consumed[0UI])
+        }
+
+        // The empty input is a real edge case — RFC 1950 still requires
+        // a 2-byte zlib header and 4-byte adler32 trailer, so the
+        // compressed form is non-empty even when the payload is.
+        test deflateInflateEmpty() {
+            var original = new UByte[0UI]
+            var compressed = Zlib.deflate(original)
+            Assert.assertTrue(compressed.length() >= 6UI)
+            var consumed = new Int[1]
+            var restored = Zlib.inflate(compressed, 0, compressed.length().toInt(), 0, consumed)
+            Assert.assertTrue(restored.length() == 0UI)
+            Assert.assertEquals(compressed.length().toInt(), consumed[0UI])
+        }
+
+        // CRC-32 must be deterministic — same bytes, same checksum, no
+        // hidden state in the C bridge.
+        test crc32IsDeterministic() {
+            var bytes = "the quick brown fox".toBytes("UTF-8")
+            var first = Zlib.crc32(bytes)
+            var second = Zlib.crc32(bytes)
+            Assert.assertTrue(first == second)
+        }
+
+        // Deep compare two UByte[] by value — Assert.assertEquals on
+        // arrays compares references, not contents.
+        static fun assertBytesEqual(expected: UByte[], actual: UByte[]) {
+            Assert.assertTrue(expected.length() == actual.length())
+            var i = 0UI
+            while (i < expected.length()) {
+                if (expected[i] != actual[i]) {
+                    Assert.fail("byte mismatch at index " + i.toString() +
+                                 ": expected " + expected[i].toString() +
+                                 ", got " + actual[i].toString())
+                }
+                i++
+            }
+        }
+
+        // Build a UByte[] from a contiguous lower-case hex string.
+        // Used to inline reference zlib streams without dragging in
+        // a hex parser from another package.
+        static fun fromHex(hex: String): UByte[] {
+            var charCount = hex.length()
+            if ((charCount % 2) != 0) {
+                throw new Exception("fromHex: odd-length input")
+            }
+            var byteCount = (charCount / 2) as UInt
+            var out = new UByte[byteCount]
+            var i = 0
+            while (i < charCount) {
+                var hi = ZlibTest.parseNibble(hex.characterAt(i.toUInt()))
+                var lo = ZlibTest.parseNibble(hex.characterAt((i + 1).toUInt()))
+                out[(i / 2).toUInt()] = ((hi * 16) + lo).toUByte()
+                i = i + 2
+            }
+            return out
+        }
+
+        static fun parseNibble(c: UShort): Int {
+            if (c >= 48US && c <= 57US) {
+                return (c - 48US).toInt()
+            }
+            if (c >= 97US && c <= 102US) {
+                return (c - 87US).toInt()
+            }
+            if (c >= 65US && c <= 70US) {
+                return (c - 55US).toInt()
+            }
+            throw new Exception("Invalid hex char: " + c.toString())
+        }
+    }
+}

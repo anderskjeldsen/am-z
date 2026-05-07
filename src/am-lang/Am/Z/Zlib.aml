@@ -1,0 +1,45 @@
+namespace Am.Z
+{
+    // zlib bindings — RFC 1950/1951 inflate/deflate plus the two
+    // checksums that ship in zlib's public API.
+    //
+    // The single-shot API is intentional: every consumer so far (git
+    // pack objects, loose objects, gzip blocks) hands us a complete
+    // compressed buffer of bounded size. A streaming variant can be
+    // layered on later if we end up needing it.
+    //
+    // libc-derived platforms link `-lz` against the system zlib. On
+    // amigaos the m68k toolchain ships zlib in its sysroot, same flag.
+    #implementationPlatforms "libc"
+    native class Zlib
+    {
+        import Am.Lang
+
+        // Inflate `input[offset .. offset+length]` into a freshly-
+        // allocated `UByte[expectedOutputSize]`. Sets `consumedOut[0]`
+        // to the number of compressed input bytes consumed — callers
+        // walking a packfile use this to step past the stream.
+        //
+        // Throws on a corrupt zlib stream, a too-small output buffer,
+        // or out-of-range offset/length. `consumedOut` must be at
+        // least one element long.
+        static native fun inflate(input: UByte[],
+                                   offset: Int,
+                                   length: Int,
+                                   expectedOutputSize: Int,
+                                   consumedOut: Int[]): UByte[]
+
+        // Compress at default level (Z_DEFAULT_COMPRESSION = 6) with
+        // standard zlib framing — the 0x78 0x9c-style header plus the
+        // adler32 trailer, matching what `inflate` expects to read.
+        static native fun deflate(input: UByte[]): UByte[]
+
+        // CRC-32 (poly 0xEDB88320) of `data`. Same routine git uses
+        // for packfile index v2 entries.
+        static native fun crc32(data: UByte[]): UInt
+
+        // Adler-32 of `data`. The trailing checksum on every zlib
+        // stream uses this; some legacy protocols expose it directly.
+        static native fun adler32(data: UByte[]): UInt
+    }
+}
