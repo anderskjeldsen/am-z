@@ -29,6 +29,21 @@ namespace Am.Z
                                    expectedOutputSize: Int,
                                    consumedOut: Int[]): UByte[]
 
+        // Same as `inflate` but for streams whose decompressed size
+        // isn't known up front. We start with a 4 KB output buffer
+        // and double it on demand via zlib's streaming `inflate(...,
+        // Z_NO_FLUSH)` until the stream ends. The returned UByte[]
+        // is exactly the inflated length — no slack tail.
+        //
+        // `consumedOut[0]` is set the same way as the fixed-size
+        // variant. Use this when reading e.g. loose git objects
+        // (the size is encoded *inside* the inflated header, so
+        // there's no way to pre-size).
+        static native fun inflateUnsized(input: UByte[],
+                                          offset: Int,
+                                          length: Int,
+                                          consumedOut: Int[]): UByte[]
+
         // Compress at default level (Z_DEFAULT_COMPRESSION = 6) with
         // standard zlib framing — the 0x78 0x9c-style header plus the
         // adler32 trailer, matching what `inflate` expects to read.

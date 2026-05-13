@@ -116,6 +116,57 @@ namespace Am.Z.Tests {
             Assert.assertEquals(compressed.length().toInt(), consumed[0UI])
         }
 
+        // Streaming inflate (no expected size up front). Smallest case
+        // — fits in the initial 4 KB buffer, no realloc.
+        test inflateUnsizedSmall() {
+            var compressed = ZlibTest.fromHex("789cf348cdc9c9d75108cf2fca495104001f9e046a")
+            var consumed = new Int[1]
+            var out = Zlib.inflateUnsized(compressed, 0,
+                                           compressed.length().toInt(),
+                                           consumed)
+            Assert.assertEquals("Hello, World!", String.fromBytes(out, "UTF-8"))
+            Assert.assertEquals(compressed.length().toInt(), consumed[0UI])
+        }
+
+        // Streaming inflate of a payload bigger than the initial 4 KB
+        // — forces at least one realloc. ~8 KB of repeated text
+        // compresses very well, so the inflated size dwarfs the
+        // compressed size.
+        test inflateUnsizedGrowsBeyondInitial() {
+            var sb = new StringBuilder()
+            var n = 0
+            while (n < 300) {
+                sb.add("the quick brown fox jumps over the lazy dog. ")
+                n++
+            }
+            var original = sb.toString().toBytes("UTF-8")
+            Assert.assertTrue(original.length() > 4096UI)  // confirm > 4 KB ceiling
+
+            var compressed = Zlib.deflate(original)
+            var consumed = new Int[1]
+            var restored = Zlib.inflateUnsized(compressed, 0,
+                                                compressed.length().toInt(),
+                                                consumed)
+            ZlibTest.assertBytesEqual(original, restored)
+        }
+
+        // The streaming form must also report `consumed` accurately
+        // when its input is embedded in a larger buffer — same
+        // promise as the fixed-size variant.
+        test inflateUnsizedReportsConsumed() {
+            var compressed = ZlibTest.fromHex("789cf348cdc9c9d75108cf2fca495104001f9e046a")
+            var padded = new UByte[compressed.length() + 10UI]
+            var i = 0UI
+            while (i < compressed.length()) {
+                padded[i] = compressed[i]
+                i++
+            }
+            var consumed = new Int[1]
+            var out = Zlib.inflateUnsized(padded, 0, padded.length().toInt(), consumed)
+            Assert.assertEquals("Hello, World!", String.fromBytes(out, "UTF-8"))
+            Assert.assertEquals(compressed.length().toInt(), consumed[0UI])
+        }
+
         // Round-trip — what we deflate must inflate back to the original.
         // Hits the deflate path that the static vector tests don't.
         test deflateInflateRoundTripShort() {
