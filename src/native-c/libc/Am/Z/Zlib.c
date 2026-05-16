@@ -94,15 +94,20 @@ function_result Am_Z_Zlib_inflate_0(aobject * var_input,
         // the actual decompressed size (Z_BUF_ERROR with avail_out=0,
         // i.e. the caller's expectedOutputSize was wrong). Both are
         // bugs at the call site, not transient.
-        const char *msg = strm.msg ? strm.msg : "unknown zlib error";
-        char buf[160];
-        snprintf(buf, sizeof(buf),
-                 "Zlib.inflate failed: rc=%d, msg=%s, in=%lu, out=%lu/%d",
-                 rc, msg, (unsigned long)strm.total_in,
-                 (unsigned long)strm.total_out, var_expectedOutputSize);
+        //
+        // Use string-literal messages so the const-char-pointer
+        // exception storage stays valid past this frame's unwind
+        // (see __create_string_constant in core.c).
         inflateEnd(&strm);
         __decrease_reference_count(out_array);
-        __throw_simple_exception(buf, "in Am_Z_Zlib_inflate_0", &__result);
+        const char *msg;
+        if      (rc == Z_DATA_ERROR)   msg = "Zlib.inflate: corrupt stream (Z_DATA_ERROR)";
+        else if (rc == Z_BUF_ERROR)    msg = "Zlib.inflate: output buffer too small (Z_BUF_ERROR)";
+        else if (rc == Z_MEM_ERROR)    msg = "Zlib.inflate: out of memory (Z_MEM_ERROR)";
+        else if (rc == Z_NEED_DICT)    msg = "Zlib.inflate: dictionary required (Z_NEED_DICT)";
+        else if (rc == Z_STREAM_ERROR) msg = "Zlib.inflate: invalid stream (Z_STREAM_ERROR)";
+        else                           msg = "Zlib.inflate: failed";
+        __throw_simple_exception(msg, "in Am_Z_Zlib_inflate_0", &__result);
         goto __exit;
     }
 
@@ -215,15 +220,17 @@ function_result Am_Z_Zlib_inflateUnsized_0(aobject * var_input,
             buf = resized;
             cap = new_cap;
         } else {
-            const char *msg = strm.msg ? strm.msg : "unknown zlib error";
-            char err[160];
-            snprintf(err, sizeof(err),
-                     "Zlib.inflateUnsized failed: rc=%d, msg=%s, in=%lu, out=%lu",
-                     rc, msg, (unsigned long) strm.total_in,
-                     (unsigned long) strm.total_out);
+            // Same dangling-pointer rule as above — message strings
+            // must outlive this frame.
             inflateEnd(&strm);
             free(buf);
-            __throw_simple_exception(err, "in Am_Z_Zlib_inflateUnsized_0", &__result);
+            const char *msg;
+            if      (rc == Z_DATA_ERROR)   msg = "Zlib.inflateUnsized: corrupt stream (Z_DATA_ERROR)";
+            else if (rc == Z_MEM_ERROR)    msg = "Zlib.inflateUnsized: out of memory (Z_MEM_ERROR)";
+            else if (rc == Z_NEED_DICT)    msg = "Zlib.inflateUnsized: dictionary required (Z_NEED_DICT)";
+            else if (rc == Z_STREAM_ERROR) msg = "Zlib.inflateUnsized: invalid stream (Z_STREAM_ERROR)";
+            else                           msg = "Zlib.inflateUnsized: failed";
+            __throw_simple_exception(msg, "in Am_Z_Zlib_inflateUnsized_0", &__result);
             goto __exit;
         }
     }
@@ -258,25 +265,75 @@ function_result Am_Z_Zlib_deflate_0(aobject * var_input)
     if (var_input != NULL) { __increase_reference_count(var_input); }
 
     array_holder *in_holder = (array_holder *) &var_input[1];
-    uLong upper = compressBound((uLong)in_holder->size);
-    Bytef *tmp = (Bytef *) malloc(upper);
+    size_t in_size = (size_t) in_holder->size;
+
+    // We force `Z_FIXED` strategy (fixed Huffman only — never stored,
+    // never dynamic). The m68k AmigaOS zlib (verified via a pure-C
+    // round-trip test, no AmLang involvement) produces a corrupt
+    // block-header byte on stored and dynamic-Huffman blocks: e.g.
+    // for 256 random bytes it writes BTYPE=10 (dynamic) but follows
+    // it with stored-block payload, so inflate immediately reports
+    // Z_DATA_ERROR. Fixed Huffman is the only path that round-trips
+    // on m68k. The cost is a few percent of compression ratio on
+    // compressible data, and a small constant overhead on
+    // incompressible data — both negligible for our git-object use
+    // case, where correctness wins.
+    //
+    // We also don't trust `compressBound()` on AmigaOS — historically
+    // it under-promises — so we oversize the dest buffer well past
+    // any plausible deflate expansion. zlib's worst case for fixed
+    // Huffman is roughly `srcLen + 5*ceil(srcLen/16383) + 6`;
+    // `srcLen * 2 + 1024` is many times the real ceiling at the cost
+    // of a bit of transient memory.
+    uLong bound = compressBound((uLong) in_size);
+    size_t safe = in_size * 2 + 1024;
+    if ((size_t) bound > safe) {
+        safe = (size_t) bound;
+    }
+
+    Bytef *tmp = (Bytef *) malloc(safe);
     if (tmp == NULL) {
-        __throw_simple_exception("Zlib.deflate: out of memory",
+        __throw_simple_exception("Zlib.deflate: out of memory (malloc)",
                                   "in Am_Z_Zlib_deflate_0", &__result);
         goto __exit;
     }
 
-    uLong out_len = upper;
-    int rc = compress(tmp, &out_len,
-                      (const Bytef *) in_holder->array_data,
-                      (uLong) in_holder->size);
+    z_stream strm;
+    memset(&strm, 0, sizeof(strm));
+    strm.next_in = (Bytef *) in_holder->array_data;
+    strm.avail_in = (uInt) in_size;
+    strm.next_out = tmp;
+    strm.avail_out = (uInt) safe;
+
+    int rc = deflateInit2(&strm,
+                          Z_DEFAULT_COMPRESSION,
+                          Z_DEFLATED,
+                          15,            // windowBits — default 32 KB window, zlib wrapper
+                          8,             // memLevel   — zlib default
+                          Z_FIXED);      // strategy   — fixed Huffman only
     if (rc != Z_OK) {
         free(tmp);
-        char buf[80];
-        snprintf(buf, sizeof(buf), "Zlib.deflate: compress failed (rc=%d)", rc);
-        __throw_simple_exception(buf, "in Am_Z_Zlib_deflate_0", &__result);
+        __throw_simple_exception("Zlib.deflate: deflateInit2 failed",
+                                  "in Am_Z_Zlib_deflate_0", &__result);
         goto __exit;
     }
+
+    rc = deflate(&strm, Z_FINISH);
+    if (rc != Z_STREAM_END) {
+        deflateEnd(&strm);
+        free(tmp);
+        const char *msg;
+        if      (rc == Z_BUF_ERROR)    msg = "Zlib.deflate: output buffer too small (Z_BUF_ERROR)";
+        else if (rc == Z_MEM_ERROR)    msg = "Zlib.deflate: out of memory (Z_MEM_ERROR)";
+        else if (rc == Z_STREAM_ERROR) msg = "Zlib.deflate: invalid stream (Z_STREAM_ERROR)";
+        else if (rc == Z_DATA_ERROR)   msg = "Zlib.deflate: corrupt data (Z_DATA_ERROR)";
+        else                           msg = "Zlib.deflate: deflate() failed";
+        __throw_simple_exception(msg, "in Am_Z_Zlib_deflate_0", &__result);
+        goto __exit;
+    }
+
+    uLong out_len = strm.total_out;
+    deflateEnd(&strm);
 
     aobject *out_array = __create_array((unsigned int) out_len, 1,
                                          &Am_Lang_Array_ta_Am_Lang_UByte,
