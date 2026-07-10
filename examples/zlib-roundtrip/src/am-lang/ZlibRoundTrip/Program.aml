@@ -1,0 +1,209 @@
+namespace ZlibRoundTrip {
+    // Standalone round-trip diagnostic for `Am.Z.Zlib` on AmigaOS.
+    //
+    // Mirrors what am-git does when writing + reading a loose object:
+    //   1. Build a byte buffer that looks like a tree object's wrapped
+    //      form (`"tree <size>\0" + <body>`).
+    //   2. `Zlib.deflate(...)` — same call LooseObjectWriter uses.
+    //   3. `Zlib.inflateUnsized(...)` — same call LooseObjectReader uses
+    //      (the sized `inflate` test-vectors don't exercise this path).
+    //   4. Assert the inflated bytes are byte-for-byte equal to the
+    //      original.
+    //
+    // If this fails on Amiga (Z_DATA_ERROR or mismatched bytes), the
+    // bug is in zlib itself / the C bridge — not in file I/O or in
+    // am-git. If it passes, the corruption is on the file-write side.
+    class Program {
+        import Am.Lang
+        import Am.Collections
+        import Am.Z
+
+        static fun main() {
+            "starting".println()
+            var failures = 0
+
+            failures = failures + Program.runCase("tiny ASCII",
+                Program.bytesFromString("hello"))
+
+            failures = failures + Program.runCase("git tree-shaped (one entry)",
+                Program.makeTreeShapedPayload(1))
+
+            failures = failures + Program.runCase("git tree-shaped (8 entries)",
+                Program.makeTreeShapedPayload(8))
+
+            // ~2 KB of mixed-but-redundant text. Forces zlib past its
+            // stored-block path into a real deflate stream.
+            failures = failures + Program.runCase("redundant 2 KB",
+                Program.makeRedundantPayload(2048))
+
+            // Single zero byte — easy edge case.
+            failures = failures + Program.runCase("single NUL",
+                Program.singleByte(0UB))
+
+            // 256 distinct byte values — every UByte covered.
+            failures = failures + Program.runCase("every byte 0..255",
+                Program.allBytes())
+
+            "".println()
+            if (failures == 0) {
+                "ALL ROUND-TRIPS PASSED".println()
+            } else {
+                ("FAILURES: " + failures.toString()).println()
+            }
+        }
+
+        // Run one case. Returns 1 on failure, 0 on success — so main()
+        // can sum.
+        static fun runCase(label: String, original: UByte[]): Int {
+            ("--- " + label + " (" + original.length().toString() + " bytes) ---").println()
+            try {
+                var compressed = Zlib.deflate(original)
+                ("  deflated to " + compressed.length().toString() + " bytes").println()
+
+                // First 16 bytes of the deflate output as decimals — a
+                // valid zlib stream starts with 120 (= 0x78) then a
+                // flag byte. Decimals dodge the need for a hex helper.
+                Program.dumpHead("  head:", compressed, 16)
+
+                // Try sized inflate too. If it works but unsized
+                // doesn't, the bug is in our streaming wrapper. If
+                // both fail, the deflated bytes themselves are bad.
+                var sizedConsumed = new Int[1]
+                try {
+                    var sized = Zlib.inflate(compressed, 0,
+                                              compressed.length().toInt(),
+                                              original.length().toInt(),
+                                              sizedConsumed)
+                    if (sized.length() == original.length()) {
+                        "  sized inflate: OK".println()
+                    } else {
+                        ("  sized inflate: length " + sized.length().toString() +
+                            " vs " + original.length().toString()).println()
+                    }
+                } catch (sex: Exception) {
+                    ("  sized inflate: FAIL (" + sex.message + ")").println()
+                }
+
+                var consumed = new Int[1]
+                var inflated = Zlib.inflateUnsized(compressed, 0,
+                                                    compressed.length().toInt(),
+                                                    consumed)
+                ("  unsized inflate: " + inflated.length().toString() + " bytes; consumed=" +
+                    consumed[0UI].toString()).println()
+
+                if (inflated.length() != original.length()) {
+                    ("  FAIL: length mismatch (orig=" + original.length().toString() +
+                        ", got=" + inflated.length().toString() + ")").println()
+                    return 1
+                }
+                var i: UInt = 0UI
+                while (i < original.length()) {
+                    if (inflated[i] != original[i]) {
+                        ("  FAIL: byte " + i.toString() + " differs").println()
+                        return 1
+                    }
+                    i++
+                }
+                "  OK".println()
+                return 0
+            } catch (ex: Exception) {
+                ("  FAIL (exception): " + ex.message).println()
+                return 1
+            }
+        }
+
+        // Print up to `maxBytes` bytes from `bytes` as space-separated
+        // decimals on one line, prefixed by `prefix`.
+        static fun dumpHead(prefix: String, bytes: UByte[], maxBytes: Int) {
+            var n = bytes.length().toInt()
+            if (n > maxBytes) {
+                n = maxBytes
+            }
+            var line = prefix
+            var i = 0
+            while (i < n) {
+                line = line + " " + bytes[i.toUInt()].toInt().toString()
+                i = i + 1
+            }
+            line.println()
+        }
+
+        // Bytes of a UTF-8 string, no extra allocation tricks.
+        static fun bytesFromString(s: String): UByte[] {
+            return s.toBytes("UTF-8")
+        }
+
+        // Build a buffer that resembles a tiny git tree object's
+        // wrapped form ("tree <n>\0" + entries). We don't need a real
+        // tree — we just want the embedded NUL and high-bit raw-SHA
+        // bytes that real trees carry, since those are exactly the
+        // shape that exposed past Amiga zlib bugs.
+        static fun makeTreeShapedPayload(entries: Int): UByte[] {
+            var body = List<UByte>.newList<UByte>()
+            var i = 0
+            while (i < entries) {
+                // Mode + space.
+                Program.appendString(body, "100644 ")
+                // Name + NUL.
+                Program.appendString(body, "file" + i.toString() + ".txt")
+                body.add(0UB)
+                // Fake 20-byte SHA — every byte value crossed.
+                var k = 0
+                while (k < 20) {
+                    body.add(((i * 20 + k) % 256).toUByte())
+                    k = k + 1
+                }
+                i = i + 1
+            }
+
+            // "tree <decimal-size>\0<body>" wrapper, same as
+            // PackObject.wrapForSha would build.
+            var prefix = "tree " + body.getSize().toString()
+            var out = List<UByte>.newList<UByte>()
+            Program.appendString(out, prefix)
+            out.add(0UB)
+            var bi = 0
+            while (bi < body.getSize()) {
+                out.add(body.get(bi))
+                bi = bi + 1
+            }
+            return out.toArray()
+        }
+
+        // Repeats "the quick brown fox jumps over the lazy dog. " until
+        // we have at least `targetBytes` bytes. Compresses well —
+        // similar to commit messages / source code.
+        static fun makeRedundantPayload(targetBytes: Int): UByte[] {
+            var sb = new StringBuilder()
+            while (sb.getLength().toInt() < targetBytes) {
+                sb.add("the quick brown fox jumps over the lazy dog. ")
+            }
+            return sb.toString().toBytes("UTF-8")
+        }
+
+        static fun singleByte(b: UByte): UByte[] {
+            var out = new UByte[1UI]
+            out[0UI] = b
+            return out
+        }
+
+        static fun allBytes(): UByte[] {
+            var out = new UByte[256UI]
+            var i: UInt = 0UI
+            while (i < 256UI) {
+                out[i] = i.toUByte()
+                i++
+            }
+            return out
+        }
+
+        private static fun appendString(buf: List<UByte>, s: String) {
+            var bytes = s.toBytes("UTF-8")
+            var i: UInt = 0UI
+            while (i < bytes.length()) {
+                buf.add(bytes[i])
+                i++
+            }
+        }
+    }
+}
