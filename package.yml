@@ -33,6 +33,8 @@ platforms:
   - id: linux-x64
     extends: libc
     gccCommand: gcc
+    gccAdditionalLibraries:
+      - z
   - id: linux-ppc32
     extends: libc
     gccCommand: powerpc-linux-gnu-gcc -O1
@@ -71,7 +73,8 @@ buildTargets:
   - id: amigaos_docker
     platform: amigaos
     dockerBuild:
-      image: amiga-gcc
+      # gcc 13.4.0b; :latest is a different gcc on each machine.
+      image: amiga-gcc:13
       buildPath: /host
   - id: macos
     platform: macos

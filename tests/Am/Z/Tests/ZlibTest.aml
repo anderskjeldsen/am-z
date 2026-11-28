@@ -19,7 +19,7 @@ namespace Am.Z.Tests {
         test crc32StandardVector() {
             var bytes = "123456789".toBytes("UTF-8")
             var c = Zlib.crc32(bytes)
-            Assert.assertTrue(c == 0xCBF43926UI)
+            Assert.assertTrue(c == (0xCBF43926 as UInt))
         }
 
         // CRC-32 of the empty string is 0.
@@ -33,7 +33,7 @@ namespace Am.Z.Tests {
         test crc32OfAbc() {
             var bytes = "abc".toBytes("UTF-8")
             var c = Zlib.crc32(bytes)
-            Assert.assertTrue(c == 0x352441C2UI)
+            Assert.assertTrue(c == (0x352441C2 as UInt))
         }
 
         // Adler-32 of the empty string is 1 (the initial accumulator).
@@ -47,13 +47,13 @@ namespace Am.Z.Tests {
         test adler32OfWikipedia() {
             var bytes = "Wikipedia".toBytes("UTF-8")
             var a = Zlib.adler32(bytes)
-            Assert.assertTrue(a == 0x11E60398UI)
+            Assert.assertTrue(a == (0x11E60398 as UInt))
         }
 
         test adler32OfAbc() {
             var bytes = "abc".toBytes("UTF-8")
             var a = Zlib.adler32(bytes)
-            Assert.assertTrue(a == 0x024D0127UI)
+            Assert.assertTrue(a == (0x024D0127 as UInt))
         }
 
         // Hand-rolled zlib stream of "Hello, World!" produced by
@@ -85,7 +85,7 @@ namespace Am.Z.Tests {
             }
             var j = 0UI
             while (j < 10UI) {
-                padded[compressed.length() + j] = 0xFFUB
+                padded[compressed.length() + j] = (0xFF as UByte)
                 j++
             }
             var consumed = new Int[1]
@@ -102,7 +102,7 @@ namespace Am.Z.Tests {
             // 7 bytes of garbage prefix.
             var p = 0UI
             while (p < 7UI) {
-                withPrefix[p] = 0xAAUB
+                withPrefix[p] = (0xAA as UByte)
                 p++
             }
             var i = 0UI
